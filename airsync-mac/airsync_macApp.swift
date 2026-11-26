@@ -8,7 +8,9 @@
 import SwiftUI
 import UserNotifications
 import AppKit
+#if !SELF_COMPILED
 import Sparkle
+#endif
 
 @main
 struct airsync_macApp: App {
@@ -19,7 +21,9 @@ struct airsync_macApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @StateObject private var appState = AppState.shared
     @AppStorage("hasPairedDeviceOnce") private var hasPairedDeviceOnce: Bool = false
+#if !SELF_COMPILED
     private let updaterController: SPUStandardUpdaterController
+#endif
 
     // Initialize NowPlayingViewModel to start sending media info to Android
     @StateObject private var macInfoSyncManager = MacInfoSyncManager.shared
@@ -31,8 +35,10 @@ struct airsync_macApp: App {
 
         let center = UNUserNotificationCenter.current()
         center.delegate = notificationDelegate
+#if !SELF_COMPILED
         updaterController = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
         updaterController.updater.checkForUpdatesInBackground()
+#endif
 
         // Register base default category with generic View action; dynamic per-notification categories added later
         let viewAction = UNNotificationAction(identifier: "VIEW_ACTION", title: "View", options: [])
@@ -89,9 +95,6 @@ struct airsync_macApp: App {
                     .applyMainWindowSetup(appDelegate: appDelegate, appState: appState)
                     .dropTarget(appState: appState)
                     .onAppear {
-                        if !appState.isNativeMirroring {
-                            dismissWindow(id: "nativeMirror")
-                        }
                         if !appState.isNativeDesktopMirroring {
                             dismissWindow(id: "nativeDesktopMirror")
                         }
@@ -130,12 +133,9 @@ struct airsync_macApp: App {
                 dismissWindow(id: "quickShareWindow")
             }
         }
-        .onChange(of: appState.isNativeMirroring) { oldValue, newValue in
-            if newValue {
-                openWindow(id: "nativeMirror")
-            } else {
-                dismissWindow(id: "nativeMirror")
-            }
+        .onChange(of: appState.nativeWindowDevices) { oldValue, newValue in // MULTI-DEVICE: one window per phone
+            for k in newValue.subtracting(oldValue) { openWindow(id: "nativeMirror", value: k) }
+            for k in oldValue.subtracting(newValue) { dismissWindow(id: "nativeMirror", value: k) }
         }
         .onChange(of: appState.isNativeDesktopMirroring) { oldValue, newValue in
             if newValue {
@@ -145,9 +145,11 @@ struct airsync_macApp: App {
             }
         }
         .commands {
+#if !SELF_COMPILED
             CommandGroup(after: .appInfo) {
                 CheckForUpdatesView(updater: updaterController.updater)
             }
+#endif
             CommandGroup(replacing: .newItem) { }
             CommandGroup(replacing: .appTermination) {
                 Button("Quit AirSync") {
@@ -338,14 +340,16 @@ struct airsync_macApp: App {
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentSize)
 
-        Window("Mirror", id: "nativeMirror") {
-            if #available(macOS 15.0, *) {
-                ScrcpyMirrorView()
-                    .environmentObject(appState)
-                    .containerBackground(.ultraThinMaterial, for: .window)
-            } else {
-                ScrcpyMirrorView()
-                    .environmentObject(appState)
+        WindowGroup("Mirror", id: "nativeMirror", for: String.self) { $key in
+            if let key {
+                if #available(macOS 15.0, *) {
+                    ScrcpyMirrorView(deviceKey: key)
+                        .environmentObject(appState)
+                        .containerBackground(.ultraThinMaterial, for: .window)
+                } else {
+                    ScrcpyMirrorView(deviceKey: key)
+                        .environmentObject(appState)
+                }
             }
         }
         .windowResizability(.contentSize)

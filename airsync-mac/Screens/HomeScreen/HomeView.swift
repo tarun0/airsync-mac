@@ -36,7 +36,7 @@ struct HomeView: View {
                 }
                 .frame(minWidth: 270)
             } detail: {
-                AppContentView()
+                AppContentView().environment(\.sidebarOpen, columnVisibility != .detailOnly)
             }
             .navigationTitle("")
             .background(.background.opacity(appState.windowOpacity))

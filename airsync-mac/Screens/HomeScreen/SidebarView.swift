@@ -10,13 +10,14 @@ import SwiftUI
 struct SidebarView: View {
     @ObservedObject var appState = AppState.shared
     @ObservedObject var discoveryManager = DiscoveryManager.shared
+    @ObservedObject var multi = ConnectedDevices.shared // MULTI-DEVICE
     @State private var isExpandedAllSeas: Bool = false
     @State private var showingPlusDesktopPopover = false
 
     var body: some View {
         VStack {
             HStack(alignment: .center, spacing: 8) {
-                let name = appState.device?.name ?? "AirSync"
+                let name = multi.list.count > 1 ? "Devices" : (appState.device?.name ?? "AirSync") // MULTI-DEVICE
                 let truncated = name.count > 16
                 ? String(name.prefix(16)) + "..."
                 : name
@@ -42,7 +43,7 @@ struct SidebarView: View {
                     .padding(4)
             }
 
-            PhoneView()
+            Group { if multi.list.count > 1 { DeviceSwitcherList() } else { PhoneView() } } // MULTI-DEVICE
                 .transition(.scale)
                 .opacity(appState.device != nil ? 1 : 0.5)
 
@@ -53,7 +54,7 @@ struct SidebarView: View {
         .frame(minWidth: 250, minHeight: 400)
         .safeAreaInset(edge: .bottom) {
 
-            if appState.adbConnected {
+            if appState.adbConnected && multi.list.count <= 1 { // MULTI-DEVICE: per-device pills live in each section
                 HStack(spacing: 12) {
                     Menu {
                         // 1. Default mirror action

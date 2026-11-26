@@ -7,7 +7,17 @@
 
 import SwiftUI
 
+// MULTI-DEVICE: set on cards shown in a secondary phone's section so actions go to that phone (nil = primary).
+private struct DeviceTargetKey: EnvironmentKey { static let defaultValue: String? = nil }
+extension EnvironmentValues {
+    var deviceTarget: String? {
+        get { self[DeviceTargetKey.self] }
+        set { self[DeviceTargetKey.self] = newValue }
+    }
+}
+
 struct NotificationCardView: View {
+    @Environment(\.deviceTarget) private var deviceTarget
 
     let notification: Notification
     let deleteNotification: () -> Void
@@ -71,7 +81,7 @@ struct NotificationCardView: View {
                                     GlassButtonView(
                                         label: action.name,
                                         action: {
-                                            WebSocketServer.shared.sendNotificationAction(id: notification.nid, name: action.name)
+                                            WebSocketServer.shared.sendNotificationAction(id: notification.nid, name: action.name, device: deviceTarget)
                                         }
                                     )
                                 }
@@ -96,6 +106,7 @@ struct NotificationCardView: View {
                         Image(systemName: "eye.slash")
                             .font(.system(size: 14, weight: .bold))
                             .frame(width: 28, height: 28)
+                            .contentShape(Circle()) // plain buttons only hit-test glyph pixels; clicks on the circle fell through to the card tap
                     }
                     .buttonStyle(.plain)
                     .help("Hide")
@@ -107,6 +118,7 @@ struct NotificationCardView: View {
                         Image(systemName: "xmark")
                             .font(.system(size: 14, weight: .bold))
                             .frame(width: 28, height: 28)
+                            .contentShape(Circle()) // plain buttons only hit-test glyph pixels; clicks on the circle fell through to the card tap
                     }
                     .buttonStyle(.plain)
                     .help("Dismiss")
@@ -138,7 +150,8 @@ struct NotificationCardView: View {
                 WebSocketServer.shared
                     .toggleNotification(
                         for: notification.package,
-                        to: false
+                        to: false,
+                        device: deviceTarget
                     )
                 hideNotification()
             } label: {
@@ -147,6 +160,7 @@ struct NotificationCardView: View {
                 )
             }
 
+            if deviceTarget == nil { // MULTI-DEVICE: Mac-side click action sheet only knows the primary's apps
             Divider()
 
             Button {
@@ -158,13 +172,14 @@ struct NotificationCardView: View {
                     systemImage: "arrow.up.forward.app"
                 )
             }
+            }
         }
         .listRowSeparator(.hidden)
     }
 
     @ViewBuilder
     private func appIconView() -> some View {
-        if let path = AppState.shared.androidApps[notification.package]?.iconUrl,
+        if let path = (deviceTarget.map { DeviceStore.shared.data(for: $0).apps } ?? AppState.shared.androidApps)[notification.package]?.iconUrl,
            let image = Image(filePath: path) {
             image
                 .resizable()
@@ -183,6 +198,7 @@ struct NotificationCardView: View {
 }
 
 private struct ReplyActionButton: View {
+    @Environment(\.deviceTarget) private var deviceTarget
     @State private var showingField = false
     @State private var replyText = ""
     let notification: Notification
@@ -225,7 +241,7 @@ private struct ReplyActionButton: View {
     private func send() {
         let text = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        WebSocketServer.shared.sendNotificationAction(id: notification.nid, name: action.name, text: text)
+        WebSocketServer.shared.sendNotificationAction(id: notification.nid, name: action.name, text: text, device: deviceTarget)
         replyText = ""
         showingField = false
     }

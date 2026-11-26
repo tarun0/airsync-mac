@@ -10,6 +10,7 @@ import UserNotifications
 
 struct SyncSettingsView: View {
     @ObservedObject var appState = AppState.shared
+    @ObservedObject var connected = ConnectedDevices.shared // MULTI-DEVICE
     @State private var showingPlusPopover = false
     @State private var showRemoteSheet = false
 
@@ -103,6 +104,12 @@ struct SyncSettingsView: View {
                                     }
                             }
 
+                            Divider()
+
+                            ManualADBConnectView()
+
+                            Divider()
+
                             HStack {
                                 Label(L("settings.alwaysKillAdbBeforeConnect"), systemImage: "arrow.clockwise.circle")
                                 Spacer()
@@ -158,6 +165,12 @@ struct SyncSettingsView: View {
                         .padding()
                         .glassBoxIfAvailable(radius: 18)
 
+                        // MULTI-DEVICE: per-phone options (clipboard, ADB, make primary, disconnect) live in one place; the rest of Settings is global.
+                        if connected.list.count > 1 || (appState.isPlus && !connected.list.isEmpty) {
+                            headerSection(title: "Devices", icon: "iphone.gen3")
+                            DevicesSettingsSection()
+                        }
+
                         // 2. Clipboard Sync
                         headerSection(title: "Clipboard Sync", icon: "clipboard")
                         VStack {
@@ -171,6 +184,7 @@ struct SyncSettingsView: View {
                                     .disabled(!appState.isClipboardSyncEnabled)
                             }
                             .opacity(appState.isClipboardSyncEnabled ? 1.0 : 0.5)
+
                         }
                         .padding()
                         .glassBoxIfAvailable(radius: 18)

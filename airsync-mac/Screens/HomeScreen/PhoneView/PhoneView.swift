@@ -12,8 +12,8 @@ struct PhoneView: View {
     @State private var displayedImage: NSImage?
 
     private var safeRatio: CGFloat {
-        let width = ScrcpyStreamClient.shared.videoWidth
-        let height = ScrcpyStreamClient.shared.videoHeight
+        let width = NativeMirrorSessions.shared[appState.primaryMirrorKey].stream.videoWidth
+        let height = NativeMirrorSessions.shared[appState.primaryMirrorKey].stream.videoHeight
         if width > 0 && height > 0 {
             return CGFloat(width) / CGFloat(height)
         }

@@ -15,9 +15,13 @@ struct NotificationView: View {
     @State private var expandedPackages: Set<String> = []
     @State private var isSilentExpanded: Bool = false
 
+    @ObservedObject private var multi = ConnectedDevices.shared // MULTI-DEVICE
+
     @ViewBuilder
     var body: some View {
-        if !appState.notifications.isEmpty {
+        if multi.list.count > 1 {
+            DeviceNotificationSections() // MULTI-DEVICE: one section per phone
+        } else if !appState.notifications.isEmpty {
             VStack(spacing: 0) {
                 if !appState.disableAllAIFeatures && summaryViewModel.showSummary {
                     NotificationSummaryView(viewModel: summaryViewModel)

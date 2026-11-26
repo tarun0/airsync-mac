@@ -11,11 +11,13 @@ internal import SwiftImageReadWrite
 
 struct ADBPairingSheetView: View {
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var appState = AppState.shared
     @StateObject private var pairingManager = ADBPairingManager.shared
     
     @State private var qrImage: CGImage?
     @State private var isHowToPairExpanded = false
     @State private var isTroubleshootingExpanded = false
+    @State private var isManualConnectExpanded = false
     
     var body: some View {
         ZStack {
@@ -51,6 +53,16 @@ struct ADBPairingSheetView: View {
                             ProgressView("Generating QR Code…")
                                 .frame(width: 200, height: 200)
                         }
+                        
+                        DisclosureGroup(isExpanded: $isManualConnectExpanded) {
+                            ManualADBConnectView()
+                                .padding(.top, 8)
+                        } label: {
+                            Label("Connect manually instead", systemImage: "network")
+                                .font(.subheadline)
+                                .bold()
+                        }
+                        .focusEffectDisabled()
                         
                         HStack(spacing: 24) {
                             // "How to pair?" Button
@@ -163,6 +175,14 @@ struct ADBPairingSheetView: View {
         .onChange(of: pairingManager.status) { _, newStatus in
             if newStatus == "Device successfully connected!" {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                    pairingManager.stopPairing()
+                    dismiss()
+                }
+            }
+        }
+        .onChange(of: appState.adbConnected) { _, connected in
+            if connected {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
                     pairingManager.stopPairing()
                     dismiss()
                 }
