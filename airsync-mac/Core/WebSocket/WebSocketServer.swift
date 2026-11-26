@@ -18,6 +18,10 @@ class WebSocketServer: ObservableObject {
     internal var server = HttpServer()
     internal var activeSessions: [WebSocketSession] = []
     internal var primarySessionID: ObjectIdentifier?
+    // MULTI-DEVICE: handshake device id per secondary session (Plus only), plus clipboard message-id seen-ring.
+    internal var secondaryDeviceIds: [ObjectIdentifier: String] = [:]
+    internal var secondaryDevices: [ObjectIdentifier: Device] = [:]
+    internal var seenClipboardIds = SeenRing(ttl: 10)
     internal var pingTimer: Timer?
     internal let pingInterval: TimeInterval = 4.5
     internal var lastActivity: [ObjectIdentifier: Date] = [:]
@@ -238,8 +242,15 @@ class WebSocketServer: ObservableObject {
                 self.activeSessions.removeAll(where: { $0 === session })
                 let sessionCount = self.activeSessions.count
                 let wasPrimary = (ObjectIdentifier(session) == self.primarySessionID)
+                // MULTI-DEVICE: drop the session from the connected list (primary id read before disconnectDevice clears it).
+                let goneId = self.secondaryDeviceIds.removeValue(forKey: ObjectIdentifier(session)) ?? (wasPrimary ? AppState.shared.device?.deviceId : nil)
+                self.secondaryDevices.removeValue(forKey: ObjectIdentifier(session))
                 if wasPrimary { self.primarySessionID = nil }
                 self.lock.unlock()
+                ConnectedDevices.shared.remove(goneId)
+                if let goneId { DispatchQueue.main.async { AppState.shared.endNativeMirror(goneId) } } // MULTI-DEVICE: stop only that phone's native session
+                if let goneId, !wasPrimary { DispatchQueue.main.async { DeviceStore.shared.remove(goneId) } }
+                print("[MultiDevice] session removed device=\(goneId ?? "?") primary=\(wasPrimary)")
                 
                 if sessionCount == 0 {
                     MacRemoteManager.shared.stopVolumeMonitoring()

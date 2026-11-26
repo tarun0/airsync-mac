@@ -156,11 +156,10 @@ class BLETransportBridge {
     private func handleClipboard(_ text: String) {
         print("[ble] Received clipboard update: \(text.prefix(20))...")
         DispatchQueue.main.async {
-            // Update clipboard if sync enabled
+            // Go through AppState so the pasteboard guards are updated and the text is not
+            // echoed straight back to the phone.
             if AppState.shared.isClipboardSyncEnabled {
-                let pasteboard = NSPasteboard.general
-                pasteboard.clearContents()
-                pasteboard.setString(text, forType: .string)
+                AppState.shared.updateClipboardFromAndroid(text)
             }
         }
     }

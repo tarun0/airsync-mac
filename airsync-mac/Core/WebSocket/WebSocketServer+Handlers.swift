@@ -16,7 +16,23 @@ extension WebSocketServer {
     func handleMessage(_ message: Message, session: WebSocketSession) {
         let sessionId = ObjectIdentifier(session)
         
-        if message.type != .device && sessionId != primarySessionID {
+        // MULTI-DEVICE: handshaked secondary sessions may only send clipboard updates.
+        let secondaryId = secondaryDeviceIds[sessionId]
+        let isSecondary = secondaryId != nil
+        if let secondaryId {
+            // MULTI-DEVICE: per-device data frames go to that phone's DeviceStore; everything else (ADB, files, remote...) stays primary-only.
+            switch message.type {
+            case .notification: handleNotification(message, deviceId: secondaryId); return
+            case .notificationUpdate: handleNotificationUpdate(message, deviceId: secondaryId); return
+            case .status: handleStatusUpdate(message, deviceId: secondaryId); return
+            case .appIcons: handleAppIcons(message, deviceId: secondaryId); return
+            default: break
+            }
+        }
+        if isSecondary && message.type != .clipboardUpdate && message.type != .device {
+            return
+        }
+        if message.type != .device && sessionId != primarySessionID && !isSecondary {
             print("[websocket] Ignoring message of type \(message.type) from non-primary session")
             return
         }
@@ -45,7 +61,7 @@ extension WebSocketServer {
         case .appIcons:
             handleAppIcons(message)
         case .clipboardUpdate:
-            handleClipboardUpdate(message)
+            handleClipboardUpdate(message, session: session)
         case .fileTransferInit:
             handleFileTransferInit(message)
         case .fileChunk:
@@ -85,6 +101,25 @@ extension WebSocketServer {
         let incomingTargetIp = (message.data.value as? [String: Any])?["targetIpAddress"] as? String ?? ""
         let isIncomingLocal = ipIsPrivatePreferred(incomingTargetIp)
         
+        // MULTI-DEVICE: a different phone (Plus only) joins as secondary without touching the primary.
+        let incomingId = (message.data.value as? [String: Any])?["id"] as? String ?? ""
+        if let oldPrimary = primarySessionID, oldPrimary != sessionId,
+           AppState.shared.isPlus, !incomingId.isEmpty,
+           let primaryId = AppState.shared.device?.deviceId, !primaryId.isEmpty, primaryId != incomingId {
+            secondaryDeviceIds[sessionId] = incomingId
+            let d = message.data.value as? [String: Any] ?? [:]
+            secondaryDevices[sessionId] = Device(name: d["name"] as? String ?? "Phone", ipAddress: d["ipAddress"] as? String ?? "",
+                                                 port: d["port"] as? Int ?? 0, version: d["version"] as? String ?? "2.0.0",
+                                                 adbPorts: d["adbPorts"] as? [String] ?? [], deviceId: incomingId)
+            self.lock.unlock()
+            ConnectedDevices.shared.upsert(id: incomingId, name: d["name"] as? String ?? "Phone", model: d["model"] as? String, isPrimary: false)
+            if let wp = d["wallpaper"] as? String { DispatchQueue.main.async { DeviceStore.shared.data(for: incomingId).wallpaper = wp } }
+            print("[MultiDevice] secondary registered device=\(incomingId)")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 6) { MultiDeviceADB.refresh() }
+            if AppState.shared.adbEnabled { MultiDeviceADB.connect(id: incomingId, name: d["name"] as? String ?? "Phone", ip: d["ipAddress"] as? String ?? "", isPrimary: false) }
+            sendMacInfoResponse(to: session, savedPackages: DeviceStore.shared.savedPackages(for: incomingId))
+            return
+        }
         if let oldPrimary = primarySessionID, oldPrimary != sessionId {
             if isIncomingLocal {
                 print("[websocket] New local session taking over as primary. Closing old session.")
@@ -122,6 +157,8 @@ extension WebSocketServer {
                 deviceId: deviceId
             )
 
+            ConnectedDevices.shared.upsert(id: deviceId, name: name, model: dict["model"] as? String, isPrimary: true) // MULTI-DEVICE
+
             if let base64 = dict["wallpaper"] as? String {
                 AppState.shared.currentDeviceWallpaperBase64 = base64
                 UserDefaults.standard.set(base64, forKey: "lastCachedWallpaperBase64")
@@ -151,7 +188,8 @@ extension WebSocketServer {
             }
 
             if (!AppState.shared.adbConnected && (AppState.shared.adbEnabled || AppState.shared.manualAdbConnectionPending || AppState.shared.wiredAdbEnabled) && AppState.shared.isPlus) {
-                let killServer = AppState.shared.userInitiatedAdbConnect || AppState.shared.alwaysKillAdbBeforeConnect
+                // MULTI-DEVICE: never kill the adb server while another phone's adb is connected.
+                let killServer = (AppState.shared.userInitiatedAdbConnect || AppState.shared.alwaysKillAdbBeforeConnect) && !MultiDeviceADB.anyConnected()
                 
                 if AppState.shared.wiredAdbEnabled {
                     ADBConnector.getWiredDevices { wiredDevices in
@@ -209,8 +247,10 @@ extension WebSocketServer {
                         }
                     }
                 } else if AppState.shared.adbEnabled || AppState.shared.manualAdbConnectionPending {
-                    // Try wireless connection directly
-                    ADBConnector.connectToADB(ip: ip, killServer: killServer)
+                    // MULTI-DEVICE: direct connect to this phone's own ip:port; legacy path only if the phone reported its own adb ports.
+                    // The "Connect ADB" buttons also land here (refresh-ports reply), so they use 5555 first too.
+                    MultiDeviceADB.connect(id: deviceId, name: name, ip: ip, isPrimary: true,
+                                           onFail: adbPorts.isEmpty ? nil : { ADBConnector.connectToADB(ip: ip, killServer: killServer) })
                     AppState.shared.manualAdbConnectionPending = false
                     AppState.shared.userInitiatedAdbConnect = false
                 }
@@ -231,11 +271,12 @@ extension WebSocketServer {
                 UserDefaults.standard.hasPairedDeviceOnce = true
             }
             
+            DispatchQueue.main.asyncAfter(deadline: .now() + 6) { MultiDeviceADB.refresh() } // MULTI-DEVICE
             sendMacInfoResponse()
         }
     }
 
-    private func handleNotification(_ message: Message) {
+    private func handleNotification(_ message: Message, deviceId: String? = nil) {
         if let dict = message.data.value as? [String: Any],
            let nid = dict["id"] as? String,
            let title = dict["title"] as? String,
@@ -270,8 +311,10 @@ extension WebSocketServer {
                 progressIndeterminate: progressIndeterminate,
                 ongoing: ongoing
             )
+            let replay = dict["replay"] as? Bool ?? false // phone re-sending its active list after (re)connect: no banner/sound
             DispatchQueue.main.async {
-                AppState.shared.addNotification(notif)
+                if replay, let rid = deviceId ?? DeviceStore.primaryId { DeviceStore.shared.noteReplay(nid: nid, id: rid) }
+                if let deviceId { DeviceStore.shared.add(notif, to: deviceId) } else { AppState.shared.addNotification(notif, replay: replay) } // MULTI-DEVICE
             }
         }
     }
@@ -326,7 +369,7 @@ extension WebSocketServer {
         }
     }
 
-    private func handleStatusUpdate(_ message: Message) {
+    private func handleStatusUpdate(_ message: Message, deviceId: String? = nil) {
         if let dict = message.data.value as? [String: Any],
            let battery = dict["battery"] as? [String: Any],
            let level = battery["level"] as? Int,
@@ -370,7 +413,7 @@ extension WebSocketServer {
 
             let oldTitle = AppState.shared.status?.music?.title
 
-            AppState.shared.status = DeviceStatus(
+            let newStatus = DeviceStatus(
                 battery: .init(level: level, isCharging: isCharging),
                 isPaired: paired,
                 music: .init(
@@ -386,6 +429,12 @@ extension WebSocketServer {
                     isBuffering: isBuffering
                 )
             )
+            // MULTI-DEVICE: a secondary only fills its own section (no Control Center / track sync).
+            if let deviceId {
+                DispatchQueue.main.async { DeviceStore.shared.data(for: deviceId).status = newStatus }
+                return
+            }
+            AppState.shared.status = newStatus
 
             DispatchQueue.main.async {
                 if oldTitle != title {
@@ -423,8 +472,9 @@ extension WebSocketServer {
         }
     }
 
-    private func handleAppIcons(_ message: Message) {
+    private func handleAppIcons(_ message: Message, deviceId: String? = nil) {
         if let dict = message.data.value as? [String: [String: Any]] {
+            if let deviceId { DeviceStore.shared.applyAppIcons(dict, to: deviceId); return } // MULTI-DEVICE
             DispatchQueue.global(qos: .background).async {
                 let incomingPackages = Set(dict.keys)
                 let existingPackages = Set(AppState.shared.androidApps.keys)
@@ -774,10 +824,11 @@ extension WebSocketServer {
         }
     }
 
-    private func handleNotificationUpdate(_ message: Message) {
+    private func handleNotificationUpdate(_ message: Message, deviceId: String? = nil) {
         if let dict = message.data.value as? [String: Any],
            let nid = dict["id"] as? String {
             if let action = dict["action"] as? String, action.lowercased() == "dismiss" || dict["dismissed"] as? Bool == true {
+                if let deviceId { DispatchQueue.main.async { DeviceStore.shared.removeNotification(nid: nid, from: deviceId) }; return } // MULTI-DEVICE
                 DispatchQueue.main.async {
                     if AppState.shared.notifications.contains(where: { $0.nid == nid }) {
                         AppState.shared.removeNotificationById(nid)
@@ -819,10 +870,21 @@ extension WebSocketServer {
         }
     }
 
-    private func handleClipboardUpdate(_ message: Message) {
+    private func handleClipboardUpdate(_ message: Message, session: WebSocketSession) {
         if let dict = message.data.value as? [String: Any],
            let text = dict["text"] as? String {
+            // MULTI-DEVICE: drop already-seen ids, apply locally, relay to all other sessions.
+            let msgId = dict["id"] as? String
+            self.lock.lock()
+            let dup = msgId.map { !seenClipboardIds.insert($0) } ?? false
+            let origin = dict["origin"] as? String ?? secondaryDeviceIds[ObjectIdentifier(session)] ?? AppState.shared.device?.deviceId
+            self.lock.unlock()
+            let srcId = deviceId(for: session)
+            let off = !ConnectedDevices.clipboardEnabled(srcId)
+            if dup { print("[MultiDevice] seen-id-drop id=\(msgId ?? "-")"); return }
+            if off { print("[MultiDevice] toggle-drop incoming clipboard from \(srcId ?? "?")"); return }
             AppState.shared.updateClipboardFromAndroid(text)
+            relayClipboard(text: text, origin: origin, id: msgId, excluding: session)
         }
     }
 
@@ -883,7 +945,7 @@ extension WebSocketServer {
         sendToFirstAvailable(message: message)
     }
 
-    private func sendMacInfoResponse() {
+    private func sendMacInfoResponse(to session: WebSocketSession? = nil, savedPackages: [String]? = nil) {
         let macName = AppState.shared.myDevice?.name ?? (Host.current().localizedName ?? "My Mac")
         let categoryTypeRaw = DeviceTypeUtil.deviceTypeDescription()
         let exactDeviceNameRaw = DeviceTypeUtil.deviceFullDescription()
@@ -891,7 +953,7 @@ extension WebSocketServer {
         let exactDeviceName = exactDeviceNameRaw.isEmpty ? categoryType : exactDeviceNameRaw
         let isPlusSubscription = AppState.shared.isPlus
         let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.0.0"
-        let savedAppPackages = Array(AppState.shared.androidApps.keys)
+        let savedAppPackages = savedPackages ?? Array(AppState.shared.androidApps.keys)
 
         let modelId = DeviceTypeUtil.modelIdentifier()
         let macInfo = MacInfo(
@@ -918,7 +980,16 @@ extension WebSocketServer {
 
                 let messageJsonData = try JSONSerialization.data(withJSONObject: messageDict, options: [])
                 if let messageJsonString = String(data: messageJsonData, encoding: .utf8) {
-                    sendToFirstAvailable(message: messageJsonString)
+                    if let session {
+                        // MULTI-DEVICE: ack a secondary session so the phone's handshake completes.
+                        if let key = symmetricKey, let enc = encryptData(Data(messageJsonString.utf8), using: key) {
+                            session.writeText(enc)
+                        } else {
+                            session.writeText(messageJsonString)
+                        }
+                    } else {
+                        sendToFirstAvailable(message: messageJsonString)
+                    }
                 }
             }
         } catch {

@@ -19,6 +19,68 @@ extension WebSocketServer {
         activeSessions.forEach { $0.writeText(message) }
     }
 
+    // MULTI-DEVICE: encrypted fan-out to every session (shared key), optionally skipping the origin.
+    func broadcastEncrypted(_ data: Data, excluding: WebSocketSession? = nil, originId: String? = nil) {
+        lock.lock()
+        defer { lock.unlock() }
+        let key = symmetricKey
+        for s in activeSessions where s !== excluding {
+            // MULTI-DEVICE: never send a text back to the device it originated from
+            if let o = originId, deviceId(for: s) == o { print("[MultiDevice] origin-exclusion-drop to \(o)"); continue }
+            if !ConnectedDevices.clipboardEnabled(deviceId(for: s)) {
+                print("[MultiDevice] toggle-drop outgoing clipboard to \(deviceId(for: s) ?? "?")")
+                continue
+            }
+            if let key = key, let enc = encryptData(data, using: key) {
+                s.writeText(enc)
+            } else if let m = String(data: data, encoding: .utf8) {
+                s.writeText(m)
+            }
+        }
+    }
+
+    /// Handshake device id for a session (secondary map, or the primary's current device). Caller may hold the lock.
+    func deviceId(for session: WebSocketSession) -> String? {
+        let sid = ObjectIdentifier(session)
+        if let id = secondaryDeviceIds[sid] { return id }
+        return sid == primarySessionID ? AppState.shared.device?.deviceId : nil
+    }
+
+    /// Swap roles: the secondary with `deviceId` becomes primary; the old primary stays connected as secondary.
+    func makePrimary(deviceId: String) {
+        lock.lock()
+        guard let sid = secondaryDeviceIds.first(where: { $0.value == deviceId })?.key,
+              let dev = secondaryDevices[sid],
+              let old = primarySessionID, let oldDev = AppState.shared.device, !oldDev.deviceId.isEmpty else {
+            lock.unlock(); return
+        }
+        secondaryDeviceIds.removeValue(forKey: sid); secondaryDevices.removeValue(forKey: sid)
+        secondaryDeviceIds[old] = oldDev.deviceId; secondaryDevices[old] = oldDev
+        primarySessionID = sid
+        lock.unlock()
+        DispatchQueue.main.async {
+            DeviceStore.shared.swapPrimary(old: oldDev.deviceId, new: deviceId) // MULTI-DEVICE: per-device data follows the role
+            AppState.shared.device = dev
+        }
+        ConnectedDevices.shared.setPrimary(deviceId)
+        // MULTI-DEVICE: retarget global ADB/mirroring state to the new primary; other phone's adb stays connected.
+        DispatchQueue.main.async {
+            if let e = ConnectedDevices.shared.list.first(where: { $0.id == deviceId }), e.adbConnected, let a = e.adbAddress {
+                MultiDeviceADB.retarget(address: a, ip: dev.ipAddress)
+            } else { AppState.shared.adbConnected = false }
+        }
+        print("[MultiDevice] primary swapped: \(oldDev.deviceId) -> \(deviceId)")
+    }
+
+    func relayClipboard(text: String, origin: String?, id: String?, excluding: WebSocketSession?) {
+        var d: [String: Any] = ["text": text, "id": id ?? UUID().uuidString]
+        if let origin { d["origin"] = origin }
+        print("[MultiDevice] relay clipboard origin=\(origin ?? "?") id=\(id ?? "-")")
+        if let data = try? JSONSerialization.data(withJSONObject: ["type": "clipboardUpdate", "data": d]) {
+            broadcastEncrypted(data, excluding: excluding, originId: origin)
+        }
+    }
+
     @discardableResult
     func sendToFirstAvailable(message: String) -> Bool {
         return sendDataToFirstAvailable(Data(message.utf8))
@@ -161,7 +223,12 @@ extension WebSocketServer {
         sendMessage(type: "fileTransferCancel", data: ["id": id])
     }
 
-    func toggleNotification(for package: String, to state: Bool) {
+    func toggleNotification(for package: String, to state: Bool, device: String? = nil) {
+        if let device, !DeviceStore.shared.isPrimary(device) { // MULTI-DEVICE: another phone's app list
+            DeviceStore.shared.setListening(package, state, for: device)
+            sendMessage(to: device, type: "toggleAppNotif", data: ["package": package, "state": "\(state)"])
+            return
+        }
         guard var app = AppState.shared.androidApps[package] else { return }
         app.listening = state
         AppState.shared.androidApps[package] = app
@@ -179,13 +246,15 @@ extension WebSocketServer {
         sendToFirstAvailable(message: message)
     }
 
-    func dismissNotification(id: String) {
+    func dismissNotification(id: String, device: String? = nil) {
+        if let device { sendMessage(to: device, type: "dismissNotification", data: ["id": id]); return } // MULTI-DEVICE
         sendMessage(type: "dismissNotification", data: ["id": id])
     }
 
-    func sendNotificationAction(id: String, name: String, text: String? = nil) {
+    func sendNotificationAction(id: String, name: String, text: String? = nil, device: String? = nil) {
         var data: [String: Any] = ["id": id, "name": name]
         if let t = text, !t.isEmpty { data["text"] = t }
+        if let device { sendMessage(to: device, type: "notificationAction", data: data); return } // MULTI-DEVICE
         sendMessage(type: "notificationAction", data: data)
     }
 
@@ -259,7 +328,11 @@ extension WebSocketServer {
     }
 
     func sendClipboardUpdate(_ message: String) {
-        let sent = sendToFirstAvailable(message: message)
+        // MULTI-DEVICE: fan out to all sessions (id/origin added by AppState).
+        lock.lock()
+        let sent = !activeSessions.isEmpty && primarySessionID != nil
+        lock.unlock()
+        if sent { broadcastEncrypted(Data(message.utf8)) }
         if !sent && BLECentralManager.shared.isAuthenticated {
              // Extract text if possible or just send raw
              if let data = message.data(using: .utf8),

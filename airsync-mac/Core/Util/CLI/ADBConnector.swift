@@ -14,6 +14,14 @@ struct WiredADBDevice: Hashable, Identifiable {
     let model: String
 }
 
+struct WirelessADBDevice: Hashable, Identifiable {
+    var id: String { serial }
+    let serial: String
+    let host: String
+    let port: UInt16
+    let model: String
+}
+
 struct ADBConnector {
 
     // Potential fallback paths
@@ -146,6 +154,237 @@ struct ADBConnector {
         }
     }
 
+    // MARK: - Manual / existing wireless ADB connections
+
+    /// Normalizes user input such as "192.168.1.42", "192.168.1.42:5555",
+    /// "adb://192.168.1.42:5555" into a host and port pair.
+    static func normalizeAddress(_ raw: String) -> (address: String, host: String, port: UInt16)? {
+        var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        value = value.replacingOccurrences(of: "adb://", with: "")
+        value = value.replacingOccurrences(of: "tcp://", with: "")
+        guard !value.isEmpty else { return nil }
+
+        let parts = value.split(separator: ":", omittingEmptySubsequences: false)
+        var host = value
+        var port: UInt16 = 5555
+
+        if parts.count == 2 {
+            host = String(parts[0]).trimmingCharacters(in: .whitespaces)
+            let portString = String(parts[1]).trimmingCharacters(in: .whitespaces)
+            guard let parsedPort = UInt16(portString), parsedPort > 0 else { return nil }
+            port = parsedPort
+        } else if parts.count > 2 {
+            return nil
+        }
+
+        guard !host.isEmpty,
+              host.range(of: #"^[A-Za-z0-9.\-]+$"#, options: .regularExpression) != nil else {
+            return nil
+        }
+
+        return ("\(host):\(port)", host, port)
+    }
+
+    /// Returns devices currently connected over TCP/IP (serial contains ":").
+    static func getWirelessDevices(completion: @escaping ([WirelessADBDevice]) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard let adbPath = findExecutable(named: "adb", fallbackPaths: possibleADBPaths) else {
+                completion([])
+                return
+            }
+
+            runADBCommand(adbPath: adbPath, arguments: ["devices", "-l"]) { output in
+                var devices: [WirelessADBDevice] = []
+                for line in output.components(separatedBy: .newlines) {
+                    let parts = line.split(separator: " ").filter { !$0.isEmpty }
+                    guard parts.count >= 2, parts[1] == "device" else { continue }
+
+                    let serial = String(parts[0])
+                    let hostPort = serial.split(separator: ":")
+                    guard hostPort.count == 2, let port = UInt16(hostPort[1]) else { continue }
+
+                    var model = "Unknown Device"
+                    for part in parts where part.hasPrefix("model:") {
+                        model = part.replacingOccurrences(of: "model:", with: "")
+                            .replacingOccurrences(of: "_", with: " ")
+                        break
+                    }
+
+                    devices.append(
+                        WirelessADBDevice(
+                            serial: serial,
+                            host: String(hostPort[0]),
+                            port: port,
+                            model: model
+                        )
+                    )
+                }
+                completion(devices)
+            }
+        }
+    }
+
+    /// Adopts a wireless ADB connection that already exists in the ADB server,
+    /// e.g. one created manually with `adb connect IP:5555`.
+    static func adoptExistingWirelessConnection(
+        preferredIP: String? = nil,
+        completion: ((Bool) -> Void)? = nil
+    ) {
+        let preferred = preferredIP?.trimmingCharacters(in: .whitespaces) ?? ""
+
+        getWirelessDevices { devices in
+            let match: WirelessADBDevice?
+            if preferred.isEmpty {
+                match = devices.first
+            } else {
+                match = devices.first(where: { $0.host == preferred })
+            }
+
+            guard let device = match else {
+                completion?(false)
+                return
+            }
+
+            DispatchQueue.main.async {
+                AppState.shared.adbConnected = true
+                AppState.shared.adbConnecting = false
+                AppState.shared.adbConnectedIP = device.host
+                AppState.shared.adbPort = device.port
+                AppState.shared.adbConnectionMode = .wireless
+                AppState.shared.adbConnectionResult = "Using existing ADB connection \(device.serial)"
+                AppState.shared.manualAdbConnectionPending = false
+                AppState.shared.userInitiatedAdbConnect = false
+                logBinaryDetection("Adopted existing wireless ADB connection: \(device.serial)")
+                completion?(true)
+            }
+        }
+    }
+
+    /// Connects to a user-supplied wireless ADB address without relying on the
+    /// ports reported by the Android app or on mDNS discovery.
+    static func connectManually(address rawAddress: String, completion: ((Bool, String) -> Void)? = nil) {
+        guard let normalized = normalizeAddress(rawAddress) else {
+            let message = "Enter a valid address like 192.168.1.42:5555"
+            DispatchQueue.main.async {
+                AppState.shared.adbConnectionResult = message
+            }
+            completion?(false, message)
+            return
+        }
+
+        connectionLock.lock()
+        if isConnecting {
+            connectionLock.unlock()
+            let message = "Another ADB connection attempt is already running."
+            completion?(false, message)
+            return
+        }
+        isConnecting = true
+        connectionLock.unlock()
+
+        DispatchQueue.main.async {
+            AppState.shared.adbConnecting = true
+            AppState.shared.adbConnectionResult = "Connecting to \(normalized.address)…"
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard let adbPath = findExecutable(named: "adb", fallbackPaths: possibleADBPaths) else {
+                DispatchQueue.main.async {
+                    AppState.shared.adbConnectionResult = "ADB not found. Please install via Homebrew: brew install android-platform-tools"
+                    AppState.shared.adbConnecting = false
+                }
+                clearConnectionFlag()
+                completion?(false, "ADB not found")
+                return
+            }
+
+            runADBCommand(adbPath: adbPath, arguments: ["connect", normalized.address]) { output in
+                let trimmedOutput = output.trimmingCharacters(in: .whitespacesAndNewlines)
+                let success = trimmedOutput.lowercased().contains("connected to")
+
+                DispatchQueue.main.async {
+                    UserDefaults.standard.lastADBCommand = "adb connect \(normalized.address)"
+
+                    if success {
+                        AppState.shared.adbConnected = true
+                        AppState.shared.adbConnecting = false
+                        AppState.shared.adbConnectedIP = normalized.host
+                        AppState.shared.adbPort = normalized.port
+                        AppState.shared.adbConnectionMode = .wireless
+                        AppState.shared.adbConnectionResult = trimmedOutput
+                        AppState.shared.manualAdbConnectionPending = false
+                        AppState.shared.userInitiatedAdbConnect = false
+                        AppState.shared.addManualADBAddress(normalized.address)
+                        logBinaryDetection("Manual ADB connection successful: \(normalized.address)")
+                    } else {
+                        AppState.shared.adbConnected = false
+                        AppState.shared.adbConnecting = false
+                        AppState.shared.adbConnectionResult = trimmedOutput.isEmpty
+                            ? "Failed to connect to \(normalized.address)"
+                            : trimmedOutput
+
+                        if !AppState.shared.suppressAdbFailureAlerts {
+                            let alert = NSAlert()
+                            alert.alertStyle = .warning
+                            alert.addButton(withTitle: "OK")
+                            alert.messageText = "Failed to connect to \(normalized.address)."
+                            alert.informativeText = buildADBFailureAlertText(failureOutputs: [trimmedOutput])
+                            presentAlertAsynchronously(alert)
+                        }
+                    }
+
+                    clearConnectionFlag()
+                    completion?(success, trimmedOutput)
+                }
+            }
+        }
+    }
+
+    /// Tries a list of addresses in order. Used as a fallback when the device
+    /// does not report ADB ports. Callers are responsible for the connection lock.
+    private static func attemptManualConnections(
+        adbPath: String,
+        addresses: [String],
+        index: Int = 0,
+        completion: @escaping (Bool) -> Void
+    ) {
+        guard index < addresses.count else {
+            completion(false)
+            return
+        }
+
+        guard let normalized = normalizeAddress(addresses[index]) else {
+            attemptManualConnections(adbPath: adbPath, addresses: addresses, index: index + 1, completion: completion)
+            return
+        }
+
+        logBinaryDetection("Attempting saved manual ADB address: \(normalized.address)")
+
+        runADBCommand(adbPath: adbPath, arguments: ["connect", normalized.address]) { output in
+            let trimmedOutput = output.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            if trimmedOutput.lowercased().contains("connected to") {
+                DispatchQueue.main.async {
+                    UserDefaults.standard.lastADBCommand = "adb connect \(normalized.address)"
+                    AppState.shared.adbConnected = true
+                    AppState.shared.adbConnecting = false
+                    AppState.shared.adbConnectedIP = normalized.host
+                    AppState.shared.adbPort = normalized.port
+                    AppState.shared.adbConnectionMode = .wireless
+                    AppState.shared.adbConnectionResult = trimmedOutput
+                    AppState.shared.manualAdbConnectionPending = false
+                    AppState.shared.userInitiatedAdbConnect = false
+                    logBinaryDetection("Connected using saved manual ADB address \(normalized.address)")
+                }
+                completion(true)
+            } else {
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.3) {
+                    attemptManualConnections(adbPath: adbPath, addresses: addresses, index: index + 1, completion: completion)
+                }
+            }
+        }
+    }
+
     private static func clearConnectionFlag() {
         connectionLock.lock()
         isConnecting = false
@@ -153,6 +392,22 @@ struct ADBConnector {
     }
 
     static func connectToADB(ip: String, killServer: Bool = false) {
+        // If the user already connected the device (e.g. `adb connect IP:5555`),
+        // adopt that live connection instead of relying on reported ports/mDNS.
+        adoptExistingWirelessConnection(preferredIP: ip) { alreadyConnected in
+            if alreadyConnected {
+                DispatchQueue.main.async {
+                    AppState.shared.adbConnecting = false
+                    AppState.shared.manualAdbConnectionPending = false
+                    AppState.shared.userInitiatedAdbConnect = false
+                }
+                return
+            }
+            connectToADBInternal(ip: ip, killServer: killServer)
+        }
+    }
+
+    private static func connectToADBInternal(ip: String, killServer: Bool = false) {
         connectionLock.lock()
         if isConnecting {
             connectionLock.unlock()
@@ -189,29 +444,59 @@ struct ADBConnector {
                 }
 
                 if devicePorts.isEmpty {
-                    if fallbackToMdns {
-                        logBinaryDetection("Device reported no ADB ports, attempting mDNS discovery...")
-                        discoverADBPorts(adbPath: adbPath, ip: ip) { ports in
-                            if ports.isEmpty {
-                                logBinaryDetection("mDNS discovery found no ports for \(ip).")
-                                DispatchQueue.main.async {
-                                    AppState.shared.adbConnected = false
-                                    AppState.shared.adbConnecting = false
-                                    AppState.shared.adbConnectionResult = "No ADB ports reported by device and mDNS discovery failed."
+                    let savedManualAddresses = AppState.shared.manualADBAddresses
+                    let failureNote = savedManualAddresses.isEmpty
+                        ? "No ADB ports reported by device and mDNS discovery failed."
+                        : "No ADB ports reported by device, saved manual addresses failed, and mDNS discovery failed."
+
+                    let runMdnsFallback: () -> Void = {
+                        if fallbackToMdns {
+                            logBinaryDetection("Device reported no ADB ports, attempting mDNS discovery...")
+                            discoverADBPorts(adbPath: adbPath, ip: ip) { ports in
+                                if ports.isEmpty {
+                                    logBinaryDetection("mDNS discovery found no ports for \(ip).")
+                                    DispatchQueue.main.async {
+                                        AppState.shared.adbConnected = false
+                                        AppState.shared.adbConnecting = false
+                                        AppState.shared.adbConnectionResult = failureNote
+                                        AppState.shared.manualAdbConnectionPending = false
+                                        AppState.shared.userInitiatedAdbConnect = false
+                                    }
+                                    clearConnectionFlag()
+                                } else {
+                                    logBinaryDetection("mDNS discovery found ports: \(ports.map(String.init).joined(separator: ", "))")
+                                    proceedWithConnection(adbPath: adbPath, ip: ip, portsToTry: ports)
                                 }
+                            }
+                        } else {
+                            logBinaryDetection("Device reported no ADB ports and mDNS fallback is disabled.")
+                            DispatchQueue.main.async {
+                                AppState.shared.adbConnected = false
+                                AppState.shared.adbConnecting = false
+                                AppState.shared.manualAdbConnectionPending = false
+                                AppState.shared.userInitiatedAdbConnect = false
+                            }
+                            clearConnectionFlag()
+                        }
+                    }
+
+                    if savedManualAddresses.isEmpty {
+                        runMdnsFallback()
+                    } else {
+                        let orderedAddresses = savedManualAddresses.sorted { lhs, rhs in
+                            let lhsMatchesIP = normalizeAddress(lhs)?.host == ip
+                            let rhsMatchesIP = normalizeAddress(rhs)?.host == ip
+                            if lhsMatchesIP != rhsMatchesIP { return lhsMatchesIP }
+                            return lhs < rhs
+                        }
+                        logBinaryDetection("Device reported no ADB ports, trying saved manual addresses: \(orderedAddresses.joined(separator: ", "))")
+                        attemptManualConnections(adbPath: adbPath, addresses: orderedAddresses) { connected in
+                            if connected {
                                 clearConnectionFlag()
                             } else {
-                                logBinaryDetection("mDNS discovery found ports: \(ports.map(String.init).joined(separator: ", "))")
-                                self.proceedWithConnection(adbPath: adbPath, ip: ip, portsToTry: ports)
+                                runMdnsFallback()
                             }
                         }
-                    } else {
-                        logBinaryDetection("Device reported no ADB ports and mDNS fallback is disabled.")
-                        DispatchQueue.main.async {
-                            AppState.shared.adbConnected = false
-                            AppState.shared.adbConnecting = false
-                        }
-                        clearConnectionFlag()
                     }
                     return
                 }
@@ -439,12 +724,31 @@ struct ADBConnector {
         }
     }
 
+    private static let scrcpyLock = NSLock()
+    private static var scrcpyRunning: [String: Process] = [:]
+    private static var scrcpyLastLaunch: [String: Date] = [:]
+
+    /// Raise a (non-bundled, SDL) scrcpy process to the front; the window appears ~0.5-1.5s after launch.
+    private static func raiseScrcpy(pid: Int32) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            for delay in [0.8, 0.8, 1.2] {
+                Thread.sleep(forTimeInterval: delay)
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+                p.arguments = ["-e", "tell application \"System Events\" to set frontmost of (first process whose unix id is \(pid)) to true"]
+                p.standardError = FileHandle.nullDevice
+                try? p.run(); p.waitUntilExit()
+            }
+        }
+    }
+
     static func startScrcpy(
         ip: String,
         port: UInt16,
         deviceName: String,
         desktop: Bool? = false,
-        package: String? = nil
+        package: String? = nil,
+        serial explicitSerial: String? = nil // MULTI-DEVICE: this phone's own adb serial; bypasses global/primary serial mapping
     ) {
         let bitrate = AppState.shared.scrcpyBitrate
         let resolution = AppState.shared.scrcpyResolution
@@ -458,6 +762,18 @@ struct ADBConnector {
         let continueApp = UserDefaults.standard.continueApp
         let directKeyInput = UserDefaults.standard.directKeyInput
         let dpi = UserDefaults.standard.scrcpyDesktopDpi
+
+        // Guard against double launch (double click) per phone + mode; re-raise the existing window instead.
+        let guardKey = "\(explicitSerial ?? "default")|\(desktop ?? false)|\(package ?? "")"
+        scrcpyLock.lock()
+        if let running = scrcpyRunning[guardKey], running.isRunning {
+            scrcpyLock.unlock(); raiseScrcpy(pid: running.processIdentifier); return
+        }
+        if let last = scrcpyLastLaunch[guardKey], Date().timeIntervalSince(last) < 2 {
+            scrcpyLock.unlock(); return
+        }
+        scrcpyLastLaunch[guardKey] = Date()
+        scrcpyLock.unlock()
 
         DispatchQueue.global(qos: .userInitiated).async {
             guard let scrcpyPath = findExecutable(named: "scrcpy", fallbackPaths: possibleScrcpyPaths) else {
@@ -489,7 +805,10 @@ struct ADBConnector {
                 }
                 
                 DispatchQueue.global(qos: .userInitiated).async {
-                    if wiredAdbEnabled, let serial = serialToUse {
+                    if let serial = explicitSerial { // MULTI-DEVICE
+                        args.append("--serial=\(serial)")
+                        logBinaryDetection("Multi-device: using explicit serial \(serial)")
+                    } else if wiredAdbEnabled, let serial = serialToUse {
                         args.append("--serial=\(serial)")
                         DispatchQueue.main.async { AppState.shared.adbConnectionMode = .wired }
                         logBinaryDetection("Wired ADB prioritized: using serial \(serial)")
@@ -561,6 +880,8 @@ struct ADBConnector {
 
                     do {
                         try task.run()
+                        scrcpyLock.lock(); scrcpyRunning[guardKey] = task; scrcpyLock.unlock()
+                        raiseScrcpy(pid: task.processIdentifier)
                     } catch {
                         DispatchQueue.main.async {
                             AppState.shared.adbConnectionResult = "Failed to start scrcpy: \(error.localizedDescription)"
@@ -582,7 +903,7 @@ struct ADBConnector {
                     let destiny = destinationURL.appendingPathComponent(fileName).path
                     
                     let wiredAdbEnabled = AppState.shared.wiredAdbEnabled
-                    let fullAddress = "\(AppState.shared.adbConnectedIP):\(AppState.shared.adbPort)"
+                    let fullAddress = AppState.shared.adbSerial ?? "\(AppState.shared.adbConnectedIP):\(AppState.shared.adbPort)"
                     AppState.shared.isADBTransferring = true
                     AppState.shared.adbTransferringFilePath = remotePath
 
@@ -630,7 +951,7 @@ struct ADBConnector {
 
     static func summonScreenshot(completion: @escaping (Data?) -> Void) {
         let wiredAdbEnabled = AppState.shared.wiredAdbEnabled
-        let fullAddress = "\(AppState.shared.adbConnectedIP):\(AppState.shared.adbPort)"
+        let fullAddress = AppState.shared.adbSerial ?? "\(AppState.shared.adbConnectedIP):\(AppState.shared.adbPort)"
         let mappedSerial = AppState.shared.selectedWiredSerial ?? (AppState.shared.device?.deviceId).flatMap { AppState.shared.deviceAdbSerials[$0] }
 
         getWiredDevices { devices in
@@ -689,7 +1010,7 @@ struct ADBConnector {
     static func push(localPath: String, remotePath: String, completion: ((Bool) -> Void)? = nil) {
         DispatchQueue.main.async {
             let wiredAdbEnabled = AppState.shared.wiredAdbEnabled
-            let fullAddress = "\(AppState.shared.adbConnectedIP):\(AppState.shared.adbPort)"
+            let fullAddress = AppState.shared.adbSerial ?? "\(AppState.shared.adbConnectedIP):\(AppState.shared.adbPort)"
             AppState.shared.isADBTransferring = true
             AppState.shared.adbTransferringFilePath = remotePath
 

@@ -39,6 +39,8 @@ class AppState: ObservableObject {
     private var clipboardCancellable: AnyCancellable?
     private var lastClipboardValue: String? = nil
     private var lastClipboardChangeCount: Int = -1
+    // Last text applied locally from Android. It must never be sent back.
+    private var lastReceivedFromAndroidText: String? = nil
     private var shouldSkipSave = false
     private var cancellables = Set<AnyCancellable>()
     private var bleWakeUpWorkItem: DispatchWorkItem?
@@ -137,6 +139,7 @@ class AppState: ObservableObject {
         self.enableMenubarAISummary = UserDefaults.standard.bool(forKey: "enableMenubarAISummary")
         self.autoMenubarSummary = UserDefaults.standard.bool(forKey: "autoMenubarSummary")
         self.alwaysKillAdbBeforeConnect = UserDefaults.standard.bool(forKey: "alwaysKillAdbBeforeConnect")
+        self.manualADBAddresses = UserDefaults.standard.stringArray(forKey: "manualADBAddresses") ?? []
 
         let savedCrashReportingMode = UserDefaults.standard.string(forKey: "crashReportingMode") ?? CrashReportingMode.manual.rawValue
         self.crashReportingMode = CrashReportingMode(rawValue: savedCrashReportingMode) ?? .manual
@@ -224,6 +227,14 @@ class AppState: ObservableObject {
 
         // Cleanup stale WebDAV mounts from previous sessions
         WebDAVManager.shared.unmount()
+
+        // Pick up a wireless ADB connection that already exists in the ADB server
+        // (for example one started manually with `adb connect IP:5555`).
+        if isPlus && (adbEnabled || wiredAdbEnabled || !manualADBAddresses.isEmpty) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                ADBConnector.adoptExistingWirelessConnection()
+            }
+        }
     }
 
     @Published var minAndroidVersion = Bundle.main.infoDictionary?["AndroidVersion"] as? String ?? "2.0.0"
@@ -409,28 +420,48 @@ class AppState: ObservableObject {
     @Published var adbConnectionMode: ADBConnectionMode? = nil
     
     @Published var recentApps: [AndroidApp] = []
-    @Published var isNativeMirroring: Bool = false {
-        didSet {
-            if isNativeMirroring {
-                if isSidebarMirroring { isSidebarMirroring = false }
-                if isNativeDesktopMirroring { isNativeDesktopMirroring = false }
-            }
-        }
+    // MULTI-DEVICE: native mirror sessions are per device (NativeMirrorSessions). These sets are the source of truth;
+    // isNativeMirroring / isSidebarMirroring below stay as "any session active" for existing single-device code.
+    @Published var nativeMirrorDeviceId: String? = nil   // target of the desktop session / legacy global setters
+    var nativeMirrorSerial: String? = nil                // adb serial for the desktop session
+    @Published var nativeWindowDevices: Set<String> = [] { didSet { clearMirrorTargetIfIdle() } } // "Android Mirror" windows, by device key
+    @Published var inlineMirrorDevices: Set<String> = [] { didSet { clearMirrorTargetIfIdle() } } // "Mirror Here" sections, by device key
+    private func clearMirrorTargetIfIdle() {
+        if nativeWindowDevices.isEmpty && inlineMirrorDevices.isEmpty && !isNativeDesktopMirroring { nativeMirrorDeviceId = nil; nativeMirrorSerial = nil }
     }
-    @Published var isSidebarMirroring: Bool = false {
-        didSet {
-            if isSidebarMirroring {
-                if isNativeMirroring { isNativeMirroring = false }
-                if isNativeDesktopMirroring { isNativeDesktopMirroring = false }
-            }
-        }
+    var mirrorSerials: [String: String] = [:]            // secondary phones' adb serials by device key (primary = default path)
+    var primaryMirrorKey: String { device?.deviceId ?? "primary" }
+    private var legacyMirrorKey: String { nativeMirrorDeviceId ?? primaryMirrorKey }
+    func setNativeWindow(_ key: String, _ on: Bool) {
+        if on {
+            inlineMirrorDevices.remove(key); nativeWindowDevices.insert(key)
+            if isNativeDesktopMirroring { isNativeDesktopMirroring = false }
+        } else { nativeWindowDevices.remove(key) }
+    }
+    func setInline(_ key: String, _ on: Bool) {
+        if on {
+            nativeWindowDevices.remove(key); inlineMirrorDevices.insert(key)
+            if isNativeDesktopMirroring { isNativeDesktopMirroring = false }
+        } else { inlineMirrorDevices.remove(key) }
+    }
+    /// Stop one device's native session(s) only.
+    func endNativeMirror(_ key: String) {
+        nativeWindowDevices.remove(key); inlineMirrorDevices.remove(key); NativeMirrorSessions.shared.stop(key)
+    }
+    var isNativeMirroring: Bool {
+        get { !nativeWindowDevices.isEmpty }
+        set { if newValue { setNativeWindow(legacyMirrorKey, true) } else { nativeWindowDevices.removeAll() } }
+    }
+    var isSidebarMirroring: Bool {
+        get { !inlineMirrorDevices.isEmpty }
+        set { if newValue { setInline(legacyMirrorKey, true) } else { inlineMirrorDevices.removeAll() } }
     }
     @Published var isNativeDesktopMirroring: Bool = false {
         didSet {
             if isNativeDesktopMirroring {
                 if isNativeMirroring { isNativeMirroring = false }
                 if isSidebarMirroring { isSidebarMirroring = false }
-            }
+            } else if !isNativeMirroring && !isSidebarMirroring { nativeMirrorDeviceId = nil; nativeMirrorSerial = nil }
         }
     }
     @Published var temporaryDragLabel: String? = nil
@@ -593,9 +624,12 @@ class AppState: ObservableObject {
         }
     }
 
+    /// MULTI-DEVICE: non-ip adb serial (mDNS/TLS) of the targeted phone; nil = use ip:port.
+    var adbSerial: String? = nil
     @Published var adbConnectedIP: String = "" {
         didSet {
             UserDefaults.standard.set(adbConnectedIP, forKey: "adbConnectedIP")
+            adbSerial = nil
         }
     }
 
@@ -911,6 +945,24 @@ class AppState: ObservableObject {
         didSet {
             UserDefaults.standard.set(alwaysKillAdbBeforeConnect, forKey: "alwaysKillAdbBeforeConnect")
         }
+    }
+
+    @Published var manualADBAddresses: [String] {
+        didSet {
+            UserDefaults.standard.set(manualADBAddresses, forKey: "manualADBAddresses")
+        }
+    }
+
+    func addManualADBAddress(_ address: String) {
+        let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var updated = manualADBAddresses.filter { $0.caseInsensitiveCompare(trimmed) != .orderedSame }
+        updated.insert(trimmed, at: 0)
+        manualADBAddresses = Array(updated.prefix(10))
+    }
+
+    func removeManualADBAddress(_ address: String) {
+        manualADBAddresses.removeAll { $0 == address }
     }
 
     @Published var isOnboardingActive: Bool = false {
@@ -1238,6 +1290,7 @@ class AppState: ObservableObject {
             }
 
             // Then locally reset state
+            self.endNativeMirror(self.primaryMirrorKey) // MULTI-DEVICE: only this phone's native session
             self.device = nil
             self.isConnectionWeak = false
             self.activeMacIp = nil
@@ -1330,7 +1383,7 @@ class AppState: ObservableObject {
         }
     }
 
-    func addNotification(_ notif: Notification) {
+    func addNotification(_ notif: Notification, replay: Bool = false) {
         DispatchQueue.main.async {
             var contentChanged = true
             withAnimation {
@@ -1343,7 +1396,7 @@ class AppState: ObservableObject {
                 }
             }
             let isAppSilentOnMac = UserDefaults.standard.appSilentNotifications[notif.package] ?? false
-            if notif.priority != "silent" && !isAppSilentOnMac && contentChanged {
+            if notif.priority != "silent" && !isAppSilentOnMac && contentChanged && !replay {
                 var appIcon: NSImage? = nil
                 if let iconPath = self.androidApps[notif.package]?.iconUrl {
                     appIcon = NSImage(contentsOfFile: iconPath)
@@ -1510,8 +1563,13 @@ class AppState: ObservableObject {
                 guard currentChangeCount != self.lastClipboardChangeCount else { return }
                 self.lastClipboardChangeCount = currentChangeCount
 
+                // MULTI-DEVICE: log why a pasteboard change is not re-broadcast
+                if let c = pasteboard.string(forType: .string), c == self.lastClipboardValue || c == self.lastReceivedFromAndroidText {
+                    print("[MultiDevice] monitor-drop: pasteboard change is text we applied/sent")
+                }
                 if let copiedString = pasteboard.string(forType: .string),
-                   copiedString != self.lastClipboardValue {
+                   copiedString != self.lastClipboardValue,
+                   copiedString != self.lastReceivedFromAndroidText {
                     self.lastClipboardValue = copiedString
                     self.sendClipboardToAndroid(text: copiedString)
                     print("[state] (clipboard) updated :" + copiedString)
@@ -1520,14 +1578,13 @@ class AppState: ObservableObject {
     }
 
     func sendClipboardToAndroid(text: String) {
-        let message = """
-    {
-        "type": "clipboardUpdate",
-        "data": {
-            "text": "\(text.replacingOccurrences(of: "\"", with: "\\\""))"
-        }
-    }
-    """
+        // MULTI-DEVICE: add origin/id (optional fields; old clients ignore them).
+        let originKey = "macClipboardOriginId"
+        let origin = UserDefaults.standard.string(forKey: originKey) ?? {
+            let v = UUID().uuidString; UserDefaults.standard.set(v, forKey: originKey); return v }()
+        let payload: [String: Any] = ["type": "clipboardUpdate",
+                                      "data": ["text": text, "origin": origin, "id": UUID().uuidString]]
+        let message = (try? JSONSerialization.data(withJSONObject: payload)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
         WebSocketServer.shared.sendClipboardUpdate(message)
         
         // Also send via BLE
@@ -1535,10 +1592,13 @@ class AppState: ObservableObject {
     }
 
     func updateClipboardFromAndroid(_ text: String) {
+        // MULTI-DEVICE: called from the socket thread; apply + record changeCount marker atomically w.r.t. the main-thread monitor
+        guard Thread.isMainThread else { DispatchQueue.main.async { self.updateClipboardFromAndroid(text) }; return }
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
         self.lastClipboardValue = text
+        self.lastReceivedFromAndroidText = text
         self.lastClipboardChangeCount = pasteboard.changeCount
 
         // Only handle URLs specially if the whole text is a valid http/https URL.
