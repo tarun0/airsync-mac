@@ -9,16 +9,27 @@ import Foundation
 
 class ScrcpyServerManager: NSObject {
     static let shared = ScrcpyServerManager()
+    // MULTI-DEVICE: one manager per NativeMirrorSession; each owns its local port, scid and clients.
+    var stream: ScrcpyStreamClient = .shared
+    var control: ScrcpyControlClient = .shared
+    var decoder: ScrcpyVideoDecoder = .shared
+    var onServerExit: (() -> Void)?
+    private var intentionalStop = false
+    private var activeSerial: String?
     
     private let serverLocalPath = Bundle.main.path(forResource: "scrcpy-server", ofType: nil) ?? "/Users/sameerasandakelum/GIT/airsync-mac/scrcpy-server"
     private let serverRemotePath = "/data/local/tmp/scrcpy-server"
-    private let serverPort: Int = 1234
+    var serverPort: Int = 1234
+    var scid: String = ""  // 8 hex digits; empty = scrcpy default socket "scrcpy"
+    private var socketName: String { scid.isEmpty ? "scrcpy" : "scrcpy_\(scid)" }
     
     private var adbProcess: Process?
     
     func startServer(serial: String, desktopMode: Bool = false, completion: @escaping (Bool) -> Void) {
         let adbPath = ADBConnector.findExecutable(named: "adb", fallbackPaths: ADBConnector.possibleADBPaths) ?? "/opt/homebrew/bin/adb"
         
+        activeSerial = serial
+        intentionalStop = false
         // Step 0: Cleanup previous instances and port forwards
         print("[ScrcpyServerManager] Cleaning up previous sessions...")
         
@@ -29,12 +40,7 @@ class ScrcpyServerManager: NSObject {
         try? cleanupPort.run()
         cleanupPort.waitUntilExit()
         
-        // Kill existing server process on device
-        let killProcess = Process()
-        killProcess.executableURL = URL(fileURLWithPath: adbPath)
-        killProcess.arguments = ["-s", serial, "shell", "pkill -f com.genymobile.scrcpy.Server || true"]
-        try? killProcess.run()
-        killProcess.waitUntilExit()
+        // MULTI-DEVICE: no blanket pkill of scrcpy servers; each session has its own scid and dies with its adb shell.
         
         // Step 1: Push the server
         pushServer(serial: serial) { success in
@@ -78,7 +84,7 @@ class ScrcpyServerManager: NSObject {
         
         let process = Process()
         process.executableURL = URL(fileURLWithPath: adbPath)
-        process.arguments = ["-s", serial, "forward", "tcp:\(serverPort)", "localabstract:scrcpy"]
+        process.arguments = ["-s", serial, "forward", "tcp:\(serverPort)", "localabstract:\(socketName)"]
         
         do {
             try process.run()
@@ -103,6 +109,7 @@ class ScrcpyServerManager: NSObject {
             "tunnel_forward=true", "audio=false", "video=true", "control=true",
             "video_codec=h265", "video_bit_rate=8000000"
         ]
+        if !scid.isEmpty { serverArgs.append("scid=\(scid)") } // MULTI-DEVICE
         
         if desktopMode {
             // Virtual display — new_display requires "WxH" or "WxH/DPI" format
@@ -124,6 +131,9 @@ class ScrcpyServerManager: NSObject {
             "app_process", "/", "com.genymobile.scrcpy.Server", "4.1"
         ] + serverArgs
         
+        process.terminationHandler = { [weak self] _ in // MULTI-DEVICE: adb/server dropped -> end only this session
+            DispatchQueue.main.async { if let self, !self.intentionalStop { self.onServerExit?() } }
+        }
         self.adbProcess = process
         self.launchCompletion = completion
         
@@ -185,6 +195,8 @@ class ScrcpyServerManager: NSObject {
     }
     
     func stopServer() {
+        intentionalStop = true
+        launchTimer?.invalidate(); launchTimer = nil; launchCompletion = nil
         if let process = adbProcess {
             if let pipe = process.standardOutput as? Pipe {
                 pipe.fileHandleForReading.readabilityHandler = nil
@@ -200,7 +212,7 @@ class ScrcpyServerManager: NSObject {
         let adbPath = ADBConnector.findExecutable(named: "adb", fallbackPaths: ADBConnector.possibleADBPaths) ?? "/opt/homebrew/bin/adb"
         let process = Process()
         process.executableURL = URL(fileURLWithPath: adbPath)
-        process.arguments = ["forward", "--remove", "tcp:\(serverPort)"]
+        process.arguments = (activeSerial.map { ["-s", $0] } ?? []) + ["forward", "--remove", "tcp:\(serverPort)"]
         
         do {
             try process.run()
@@ -211,9 +223,9 @@ class ScrcpyServerManager: NSObject {
         }
     }
     
-    func startMirroringSession(appState: AppState, streamClient: ScrcpyStreamClient, desktopMode: Bool = false, completion: @escaping (Bool, String?) -> Void) {
+    func startMirroringSession(appState: AppState, desktopMode: Bool = false, serial explicitSerial: String? = nil, completion: @escaping (Bool, String?) -> Void) {
         // Stop any current session first to prevent port/process clashes
-        self.stopMirroringSession(streamClient: streamClient)
+        self.stopMirroringSession()
         
         let wiredAdbEnabled = appState.wiredAdbEnabled
         let wirelessAddress = "\(appState.adbConnectedIP):\(appState.adbPort)"
@@ -229,7 +241,9 @@ class ScrcpyServerManager: NSObject {
             }
             
             let finalSerial: String?
-            if wiredAdbEnabled, let serial = serialToUse {
+            if let explicit = explicitSerial { // MULTI-DEVICE: chosen phone's own serial
+                finalSerial = explicit
+            } else if wiredAdbEnabled, let serial = serialToUse {
                 finalSerial = serial
             } else if adbConnected && !appState.adbConnectedIP.isEmpty {
                 finalSerial = wirelessAddress
@@ -237,6 +251,7 @@ class ScrcpyServerManager: NSObject {
                 finalSerial = nil
             }
             
+            NSLog("[MultiDevice] mirror serial explicit=%@ final=%@ port=%d scid=%@", explicitSerial ?? "nil", finalSerial ?? "nil", self.serverPort, self.scid) // MULTI-DEVICE
             guard let serial = finalSerial else {
                 DispatchQueue.main.async {
                     completion(false, "No ADB device detected. Please connect your device via USB or Wi-Fi.")
@@ -252,20 +267,21 @@ class ScrcpyServerManager: NSObject {
                     return
                 }
                 DispatchQueue.main.async {
-                    streamClient.onPacketReceived = { data, isConfig, isKeyframe, pts in
-                        ScrcpyVideoDecoder.shared.decodePacket(data: data, isConfig: isConfig, pts: pts)
+                    let decoder = self.decoder
+                    self.stream.onPacketReceived = { data, isConfig, isKeyframe, pts in
+                        decoder.decodePacket(data: data, isConfig: isConfig, pts: pts)
                     }
-                    streamClient.connect()
-                    ScrcpyControlClient.shared.connect()
+                    self.stream.connect(port: UInt16(self.serverPort))
+                    self.control.connect(port: UInt16(self.serverPort))
                     completion(true, nil)
                 }
             }
         }
     }
     
-    func stopMirroringSession(streamClient: ScrcpyStreamClient) {
-        streamClient.disconnect()
-        ScrcpyControlClient.shared.disconnect()
+    func stopMirroringSession() {
+        stream.disconnect()
+        control.disconnect()
         self.stopServer()
     }
 }

@@ -10,6 +10,8 @@ import SwiftUI
 
 class NavbarWindowController {
     var window: NSWindow?
+    var control: ScrcpyControlClient = .shared // MULTI-DEVICE
+    var deviceKey: String?
     private var isDismissing = false
     
     func show(parent: NSWindow, isMirroring: Bool) {
@@ -37,7 +39,7 @@ class NavbarWindowController {
             panel.level = .floating
             panel.alphaValue = 0.0
             
-            let hostingView = NSHostingView(rootView: FloatingNavbar())
+            let hostingView = NSHostingView(rootView: FloatingNavbar(control: control, deviceKey: deviceKey))
             hostingView.frame = NSRect(x: 0, y: 0, width: width, height: height)
             panel.contentView = hostingView
             

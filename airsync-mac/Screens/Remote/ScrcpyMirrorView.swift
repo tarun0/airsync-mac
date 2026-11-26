@@ -8,6 +8,7 @@
 import SwiftUI
 
 struct ScrcpyMirrorView: View {
+    var deviceKey: String // MULTI-DEVICE
     var body: some View {
         ScrcpyBaseMirrorView(
             desktopMode: false,
@@ -15,7 +16,8 @@ struct ScrcpyMirrorView: View {
             defaultTitle: "AirSync Mirror",
             defaultIconName: "iphone",
             defaultRatio: 9.0 / 19.5,
-            isDesktopResizeEnabled: false
+            isDesktopResizeEnabled: false,
+            deviceKey: deviceKey
         )
     }
 }

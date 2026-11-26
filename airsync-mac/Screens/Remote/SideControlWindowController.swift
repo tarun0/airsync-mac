@@ -10,6 +10,8 @@ import SwiftUI
 
 class SideControlWindowController {
     var window: NSWindow?
+    var control: ScrcpyControlClient = .shared // MULTI-DEVICE
+    var deviceKey: String?
     private var isDismissing = false
     
     func show(parent: NSWindow, isMirroring: Bool) {
@@ -17,7 +19,7 @@ class SideControlWindowController {
         
         if window == nil {
             let width: CGFloat = 40
-            let height: CGFloat = 140
+            let height: CGFloat = 184
             
             let parentFrame = parent.frame
             let x = parentFrame.origin.x + parentFrame.size.width + 12
@@ -38,7 +40,7 @@ class SideControlWindowController {
             panel.level = .floating
             panel.alphaValue = 0.0
             
-            let hostingView = NSHostingView(rootView: SideControlBar())
+            let hostingView = NSHostingView(rootView: SideControlBar(control: control, deviceKey: deviceKey))
             hostingView.frame = NSRect(x: 0, y: 0, width: width, height: height)
             panel.contentView = hostingView
             

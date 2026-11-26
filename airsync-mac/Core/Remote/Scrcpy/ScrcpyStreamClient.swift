@@ -25,7 +25,9 @@ class ScrcpyStreamClient: ObservableObject {
     
     var onPacketReceived: ((Data, Bool, Bool, UInt64) -> Void)?
     
+    private var port: UInt16 = 1234 // MULTI-DEVICE: per-session local forward port (retries reuse it)
     func connect(host: String = "127.0.0.1", port: UInt16 = 1234) {
+        self.port = port
         // Reset retry count if it's a fresh manual connection
         if retryCount == 0 {
             print("[ScrcpyStreamClient] Connecting to \(host):\(port)...")
@@ -75,7 +77,7 @@ class ScrcpyStreamClient: ObservableObject {
         print("[ScrcpyStreamClient] Retrying connection in \(delay)s... (Attempt \(retryCount)/\(maxRetries))")
         
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            self?.connect()
+            self?.connect(port: self?.port ?? 1234)
         }
     }
     

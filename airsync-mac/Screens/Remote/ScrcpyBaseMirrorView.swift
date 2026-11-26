@@ -16,17 +16,31 @@ struct ScrcpyBaseMirrorView: View {
     let defaultIconName: String
     let defaultRatio: CGFloat
     let isDesktopResizeEnabled: Bool
+    var deviceKey: String? = nil // MULTI-DEVICE: native mirror window of this device (nil = desktop window)
 
     @Environment(\.dismissWindow) var dismissWindow
     @EnvironmentObject var appState: AppState
-    @StateObject private var streamClient = ScrcpyStreamClient.shared
+    @StateObject private var streamClient: ScrcpyStreamClient
+    private let session: NativeMirrorSession
+    private var sessionKey: String { deviceKey ?? "desktop" }
+
+    init(desktopMode: Bool, windowId: String, defaultTitle: String, defaultIconName: String, defaultRatio: CGFloat, isDesktopResizeEnabled: Bool, deviceKey: String? = nil) {
+        self.desktopMode = desktopMode; self.windowId = windowId; self.defaultTitle = defaultTitle
+        self.defaultIconName = defaultIconName; self.defaultRatio = defaultRatio
+        self.isDesktopResizeEnabled = isDesktopResizeEnabled; self.deviceKey = deviceKey
+        let s = NativeMirrorSessions.shared[deviceKey ?? "desktop"]
+        self.session = s
+        _streamClient = StateObject(wrappedValue: s.stream)
+        _navbarController = State(initialValue: { let c = NavbarWindowController(); c.control = s.control; c.deviceKey = deviceKey; return c }())
+        _sideController = State(initialValue: { let c = SideControlWindowController(); c.control = s.control; c.deviceKey = deviceKey; return c }())
+    }
     @State private var isMirroring = false
     @State private var errorMessage: String?
     @State private var isHovering = false
     @State private var currentWindow: NSWindow?
     @State private var isWindowActive = false
-    @State private var navbarController = NavbarWindowController()
-    @State private var sideController = SideControlWindowController()
+    @State private var navbarController: NavbarWindowController
+    @State private var sideController: SideControlWindowController
     @AppStorage("showMirrorControls") private var showMirrorControls = true
 
     private var safeRatio: CGFloat {
@@ -46,7 +60,7 @@ struct ScrcpyBaseMirrorView: View {
 
     @ViewBuilder
     private var metalView: some View {
-        MetalVideoView(streamClient: streamClient)
+        MetalVideoView(streamClient: streamClient, control: session.control, decoder: session.decoder)
             .aspectRatio(safeRatio, contentMode: .fit)
             .cornerRadius(contentCornerRadius)
             .padding(.top, isHovering ? 8 : 0)
@@ -152,7 +166,7 @@ struct ScrcpyBaseMirrorView: View {
             }))
             .ignoresSafeArea()
             .onAppear {
-                let isActive = desktopMode ? AppState.shared.isNativeDesktopMirroring : AppState.shared.isNativeMirroring
+                let isActive = desktopMode ? AppState.shared.isNativeDesktopMirroring : AppState.shared.nativeWindowDevices.contains(sessionKey)
                 if !isActive {
                     dismissWindow(id: windowId)
                     return
@@ -245,19 +259,42 @@ struct ScrcpyBaseMirrorView: View {
                 .multilineTextAlignment(.center)
                 .padding(.horizontal)
 
-            if errorMessage != nil {
-                Button(action: startMirroring) {
-                    Text("Retry Connection")
+            HStack(spacing: 12) {
+                if errorMessage != nil {
+                    Button(action: startMirroring) {
+                        Text("Retry Connection")
+                            .font(.headline)
+                            .padding(.horizontal, 24)
+                            .padding(.vertical, 10)
+                            .background(Color.accentColor)
+                            .foregroundColor(.white)
+                            .cornerRadius(10)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Button(action: closeMirrorWindow) {
+                    Text(errorMessage == nil ? "Cancel" : "Close")
                         .font(.headline)
                         .padding(.horizontal, 24)
                         .padding(.vertical, 10)
-                        .background(Color.accentColor)
-                        .foregroundColor(.white)
+                        .background(Color.secondary.opacity(0.2))
+                        .foregroundColor(.primary)
                         .cornerRadius(10)
                 }
                 .buttonStyle(.plain)
             }
         }
+    }
+
+    private func closeMirrorWindow() {
+        if desktopMode {
+            AppState.shared.isNativeDesktopMirroring = false
+        } else {
+            AppState.shared.setNativeWindow(sessionKey, false)
+        }
+        dismissWindow(id: windowId)
+        stopMirroring()
     }
 
     private func setupWindow(_ window: NSWindow) {
@@ -285,7 +322,7 @@ struct ScrcpyBaseMirrorView: View {
             if desktopMode {
                 AppState.shared.isNativeDesktopMirroring = false
             } else {
-                AppState.shared.isNativeMirroring = false
+                AppState.shared.setNativeWindow(sessionKey, false)
             }
             self.stopMirroring()
         }
@@ -302,7 +339,7 @@ struct ScrcpyBaseMirrorView: View {
                 let backingSize = contentView.convertToBacking(contentView.bounds).size
                 let width = UInt16(backingSize.width)
                 let height = UInt16(backingSize.height)
-                ScrcpyControlClient.shared.sendResizeDisplay(width: width, height: height)
+                session.control.sendResizeDisplay(width: width, height: height)
             }
         }
 
@@ -332,7 +369,7 @@ struct ScrcpyBaseMirrorView: View {
 
     private func startMirroring() {
         errorMessage = nil
-        ScrcpyServerManager.shared.startMirroringSession(appState: AppState.shared, streamClient: streamClient, desktopMode: desktopMode) { success, errorMsg in
+        session.start(desktopMode: desktopMode, serial: desktopMode ? AppState.shared.nativeMirrorSerial : AppState.shared.mirrorSerials[sessionKey]) { success, errorMsg in
             if success {
                 self.isMirroring = true
             } else {
@@ -342,7 +379,7 @@ struct ScrcpyBaseMirrorView: View {
     }
 
     private func stopMirroring() {
-        ScrcpyServerManager.shared.stopMirroringSession(streamClient: streamClient)
+        session.stop()
         isMirroring = false
     }
 

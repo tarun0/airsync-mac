@@ -8,6 +8,8 @@
 import SwiftUI
 
 struct FloatingNavbar: View {
+    var control: ScrcpyControlClient = .shared // MULTI-DEVICE
+    var deviceKey: String? = nil
     @State private var hoveredButton: Int? = nil // 0 for back, 1 for home, 2 for recents
     
     var body: some View {
@@ -70,10 +72,10 @@ struct FloatingNavbar: View {
     
     private func triggerNavKey(_ keycode: UInt32) {
         // Send Key Down
-        ScrcpyControlClient.shared.sendKeyEvent(action: 0, keycode: keycode)
+        control.sendKeyEvent(action: 0, keycode: keycode)
         // Send Key Up after short delay
         DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) {
-            ScrcpyControlClient.shared.sendKeyEvent(action: 1, keycode: keycode)
+            control.sendKeyEvent(action: 1, keycode: keycode)
         }
     }
 }

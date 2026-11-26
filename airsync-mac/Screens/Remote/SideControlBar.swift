@@ -8,12 +8,42 @@
 import SwiftUI
 
 struct SideControlBar: View {
+    var control: ScrcpyControlClient = .shared // MULTI-DEVICE
+    var deviceKey: String? = nil
+    @State private var hoveredClose = false
     @State private var hoveredPower = false
     @State private var hoveredVolUp = false
     @State private var hoveredVolDown = false
     
     var body: some View {
         VStack(spacing: 12) {
+            // Close Mirror Pill
+            VStack {
+                Button(action: {
+                    DispatchQueue.main.async {
+                        if let k = deviceKey { AppState.shared.setNativeWindow(k, false) } else {
+                            AppState.shared.isNativeDesktopMirroring = false
+                            AppState.shared.isNativeMirroring = false
+                        }
+                    }
+                }) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(width: 28, height: 28)
+                        .background(hoveredClose ? Color.white.opacity(0.15) : Color.clear)
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help("Close mirror window")
+                .accessibilityLabel("Close mirror window")
+                .onHover { isHovered in
+                    hoveredClose = isHovered
+                }
+            }
+            .frame(width: 40, height: 40)
+            .glassBoxIfAvailable(radius: 20)
+
             // Power Pill
             VStack {
                 Button(action: {
@@ -75,9 +105,9 @@ struct SideControlBar: View {
     }
     
     private func triggerNavKey(_ keycode: UInt32) {
-        ScrcpyControlClient.shared.sendKeyEvent(action: 0, keycode: keycode)
+        control.sendKeyEvent(action: 0, keycode: keycode)
         DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) {
-            ScrcpyControlClient.shared.sendKeyEvent(action: 1, keycode: keycode)
+            control.sendKeyEvent(action: 1, keycode: keycode)
         }
     }
 }

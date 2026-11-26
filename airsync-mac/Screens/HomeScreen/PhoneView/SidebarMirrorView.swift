@@ -10,7 +10,15 @@ import MetalKit
 
 struct SidebarMirrorView: View {
     @ObservedObject var appState = AppState.shared
-    @StateObject private var streamClient = ScrcpyStreamClient.shared
+    @StateObject private var streamClient: ScrcpyStreamClient
+    private let session: NativeMirrorSession // MULTI-DEVICE: this device's own session
+    private let key: String
+    init(deviceKey: String? = nil) {
+        let k = deviceKey ?? AppState.shared.primaryMirrorKey
+        let s = NativeMirrorSessions.shared[k]
+        key = k; session = s
+        _streamClient = StateObject(wrappedValue: s.stream)
+    }
     @State private var isMirroring = false
     @State private var errorMessage: String?
 
@@ -24,7 +32,7 @@ struct SidebarMirrorView: View {
     var body: some View {
         ZStack {
             if isMirroring {
-                MetalVideoView(streamClient: streamClient)
+                MetalVideoView(streamClient: streamClient, control: session.control, decoder: session.decoder)
                     .overlay {
                         if streamClient.videoWidth == 0 {
                             ProgressView()
@@ -58,7 +66,7 @@ struct SidebarMirrorView: View {
 
     private func startMirroring() {
         errorMessage = nil
-        ScrcpyServerManager.shared.startMirroringSession(appState: AppState.shared, streamClient: streamClient) { success, errorMsg in
+        session.start(serial: AppState.shared.mirrorSerials[key]) { success, errorMsg in
             if success {
                 self.isMirroring = true
             } else {
@@ -68,7 +76,7 @@ struct SidebarMirrorView: View {
     }
     
     private func stopMirroring() {
-        ScrcpyServerManager.shared.stopMirroringSession(streamClient: streamClient)
+        session.stop()
         isMirroring = false
     }
 }

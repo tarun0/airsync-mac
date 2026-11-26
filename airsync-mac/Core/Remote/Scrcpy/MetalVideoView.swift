@@ -8,26 +8,39 @@
 import SwiftUI
 import MetalKit
 
+// MULTI-DEVICE: aspect-fit rect of a w x h video centered in a container (pure; same math for render + input).
+func aspectFitRect(videoWidth: CGFloat, videoHeight: CGFloat, in size: CGSize) -> CGRect {
+    guard videoWidth > 0, videoHeight > 0, size.width > 0, size.height > 0 else { return CGRect(origin: .zero, size: size) }
+    let scale = min(size.width / videoWidth, size.height / videoHeight)
+    let w = videoWidth * scale, h = videoHeight * scale
+    return CGRect(x: (size.width - w) / 2, y: (size.height - h) / 2, width: w, height: h)
+}
+
 struct MetalVideoView: NSViewRepresentable {
     @ObservedObject var streamClient: ScrcpyStreamClient
+    var control: ScrcpyControlClient = .shared      // MULTI-DEVICE: this device's session
+    var decoder: ScrcpyVideoDecoder = .shared
     
     func makeNSView(context: Context) -> MTKView {
         let mtkView = ScrcpyMTKView()
         mtkView.device = MTLCreateSystemDefaultDevice()
         mtkView.delegate = context.coordinator
         mtkView.framebufferOnly = false
+        mtkView.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1) // MULTI-DEVICE: letterbox bars
         mtkView.colorPixelFormat = .bgra8Unorm
         
         // Pass stream client to view for coordinate mapping
         mtkView.streamClient = streamClient
+        mtkView.control = control
         
-        context.coordinator.setupMetal(device: mtkView.device!)
+        context.coordinator.setupMetal(device: mtkView.device!, decoder: decoder)
         
         return mtkView
     }
     
     class ScrcpyMTKView: MTKView {
         var streamClient: ScrcpyStreamClient?
+        var control: ScrcpyControlClient = .shared
         
         override func mouseDown(with event: NSEvent) {
             window?.makeFirstResponder(self)
@@ -55,7 +68,7 @@ struct MetalVideoView: NSViewRepresentable {
                     if flags.contains(.command) { metaState |= 0x10000 }
                 }
                 
-                ScrcpyControlClient.shared.sendKeyEvent(action: 0, keycode: keycode, metaState: metaState)
+                control.sendKeyEvent(action: 0, keycode: keycode, metaState: metaState)
             } else {
                 super.keyDown(with: event)
             }
@@ -79,7 +92,7 @@ struct MetalVideoView: NSViewRepresentable {
                     if flags.contains(.command) { metaState |= 0x10000 }
                 }
                 
-                ScrcpyControlClient.shared.sendKeyEvent(action: 1, keycode: keycode, metaState: metaState)
+                control.sendKeyEvent(action: 1, keycode: keycode, metaState: metaState)
             } else {
                 super.keyUp(with: event)
             }
@@ -170,8 +183,8 @@ struct MetalVideoView: NSViewRepresentable {
         private var rightClickDidTriggerHome = false
         
         private func sendHomeButton() {
-            ScrcpyControlClient.shared.sendKeyEvent(action: 0, keycode: 3)
-            ScrcpyControlClient.shared.sendKeyEvent(action: 1, keycode: 3)
+            control.sendKeyEvent(action: 0, keycode: 3)
+            control.sendKeyEvent(action: 1, keycode: 3)
         }
         
         // Secondary click: long press sends Home (3), short press sends Back (4)
@@ -188,8 +201,8 @@ struct MetalVideoView: NSViewRepresentable {
             rightClickTimer?.invalidate()
             rightClickTimer = nil
             if !rightClickDidTriggerHome {
-                ScrcpyControlClient.shared.sendKeyEvent(action: 0, keycode: 4)
-                ScrcpyControlClient.shared.sendKeyEvent(action: 1, keycode: 4)
+                control.sendKeyEvent(action: 0, keycode: 4)
+                control.sendKeyEvent(action: 1, keycode: 4)
             }
         }
         
@@ -208,8 +221,10 @@ struct MetalVideoView: NSViewRepresentable {
             let point = convert(event.locationInWindow, from: nil)
             
             // Coordinate mapping: NSView (flipped Y) to Android (0,0 is top-left)
-            let x = Int32(max(0, min(1.0, point.x / frame.width)) * Double(client.videoWidth))
-            let y = Int32(max(0, min(1.0, 1.0 - (point.y / frame.height))) * Double(client.videoHeight))
+            // MULTI-DEVICE: map relative to the letterboxed video rect, not the whole view
+            let r = aspectFitRect(videoWidth: CGFloat(client.videoWidth), videoHeight: CGFloat(client.videoHeight), in: bounds.size)
+            let x = Int32(max(0, min(1.0, (point.x - r.minX) / r.width)) * Double(client.videoWidth))
+            let y = Int32(max(0, min(1.0, 1.0 - ((point.y - r.minY) / r.height))) * Double(client.videoHeight))
             
             // For scrcpy scroll events, positive scrolls left/up, negative scrolls right/down.
             // On macOS:
@@ -219,7 +234,7 @@ struct MetalVideoView: NSViewRepresentable {
             let scrollX = Float(event.scrollingDeltaX)
             let scrollY = Float(event.scrollingDeltaY)
             
-            ScrcpyControlClient.shared.sendScrollEvent(
+            control.sendScrollEvent(
                 x: x,
                 y: y,
                 width: UInt16(client.videoWidth),
@@ -235,10 +250,12 @@ struct MetalVideoView: NSViewRepresentable {
             let point = convert(event.locationInWindow, from: nil)
             
             // Coordinate mapping: NSView (flipped Y) to Android (0,0 is top-left)
-            let x = UInt32(max(0, min(1.0, point.x / frame.width)) * Double(client.videoWidth))
-            let y = UInt32(max(0, min(1.0, 1.0 - (point.y / frame.height))) * Double(client.videoHeight))
+            // MULTI-DEVICE: map relative to the letterboxed video rect, not the whole view
+            let r = aspectFitRect(videoWidth: CGFloat(client.videoWidth), videoHeight: CGFloat(client.videoHeight), in: bounds.size)
+            let x = UInt32(max(0, min(1.0, (point.x - r.minX) / r.width)) * Double(client.videoWidth))
+            let y = UInt32(max(0, min(1.0, 1.0 - ((point.y - r.minY) / r.height))) * Double(client.videoHeight))
             
-            ScrcpyControlClient.shared.sendTouchEvent(
+            control.sendTouchEvent(
                 action: action,
                 x: x, y: y,
                 width: UInt16(client.videoWidth),
@@ -266,7 +283,7 @@ struct MetalVideoView: NSViewRepresentable {
         private var currentBuffer: CVPixelBuffer?
         private let lock = NSLock()
         
-        func setupMetal(device: MTLDevice) {
+        func setupMetal(device: MTLDevice, decoder: ScrcpyVideoDecoder) {
             self.device = device
             self.commandQueue = device.makeCommandQueue()
             
@@ -285,7 +302,7 @@ struct MetalVideoView: NSViewRepresentable {
             CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &textureCache)
             
             // Subscribe to decoded frames
-            ScrcpyVideoDecoder.shared.onDecodedFrame = { [weak self] buffer in
+            decoder.onDecodedFrame = { [weak self] buffer in
                 self?.updateFrame(buffer)
             }
         }
@@ -327,6 +344,9 @@ struct MetalVideoView: NSViewRepresentable {
             guard let commandBuffer = commandQueue.makeCommandBuffer(),
                   let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor) else { return }
             
+            // MULTI-DEVICE: aspect-fit viewport (letterbox); pixel units = drawable size
+            let fit = aspectFitRect(videoWidth: CGFloat(width), videoHeight: CGFloat(height), in: view.drawableSize)
+            encoder.setViewport(MTLViewport(originX: fit.minX, originY: fit.minY, width: fit.width, height: fit.height, znear: 0, zfar: 1))
             encoder.setRenderPipelineState(pipelineState)
             encoder.setFragmentTexture(yTex, index: 0)
             encoder.setFragmentTexture(uvTex, index: 1)
