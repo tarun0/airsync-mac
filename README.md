@@ -21,6 +21,9 @@ Needs the matching Android fork for the multi-device parts. Items marked (Plus) 
 - **Android reconnect and UI tweaks**: exponential reconnect backoff with jitter, optional Wi-Fi whitelist for reconnects, hide-when-idle media bar, shorter clipboard confirmation pill.
 - **Fixes**: crash in the sections grid with no entries, notification dismiss (X) hit target, `macInfo` ack so secondary phones finish their handshake, clipboard JSON escaping on Android.
 
+## Funding
+
+Any funding or payment for AirSync belongs to the original author (see the upstream links and `.github/FUNDING.yml`). This fork does not solicit or accept payments, and has no affiliation with the author's paid Plus/Pro offering beyond the upstream licence terms.
 ## More information
 
 Architecture, build instructions, operational gotchas, limits, testing notes, roadmap, upstream sync and licensing: [docs/MULTI_DEVICE.md](docs/MULTI_DEVICE.md).
